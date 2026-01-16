@@ -1,0 +1,285 @@
+; MVME160 Automatic Gauge Controller (AGC) — 68k Assembly (MC68020)
+; ----------------------------------------------------------------------------
+; Demonstration of a PID-based automatic gauge control loop running at ~100 Hz
+; on the Motorola MVME160 single-board computer (MC68020 CPU, VMEbus system).
+; The code shows how to use the onboard DUART for serial communication, read
+; a process variable (PV) from a VME-mapped ADC, and output a control value
+; to a VME-mapped DAC. The goal is to maintain a target setpoint (SP).
+;
+; Features:
+; - Simple fixed-point PID control using Q8.8 format (integer = value*256)
+; - Polled DUART serial console for real-time adjustment of SP and gains
+; - Compact busy-wait loop to simulate a 100 Hz control cycle
+; - Human-readable serial interface for parameter tuning
+;
+; ----------------------------------------------------------------------------
+; Console Commands (sent via serial terminal at 9600 8N1)
+; ----------------------------------------------------------------------------
+;   '[' : Decrease Setpoint (SP)
+;   ']' : Increase Setpoint (SP)
+;   '(' : Decrease proportional gain (Kp)
+;   ')' : Increase proportional gain (Kp)
+;   '{' : Decrease integral gain (Ki)
+;   '}' : Increase integral gain (Ki)
+;   '<' : Decrease derivative gain (Kd)
+;   '>' : Increase derivative gain (Kd)
+;   'g' : Print current control status (PV, SP, U, raw)
+;
+; ----------------------------------------------------------------------------
+; Assembly Source Organization
+; ----------------------------------------------------------------------------
+;  - Configuration constants and vector table
+;  - Initialization routines (DUART)
+;  - Main control loop with PID algorithm
+;  - Serial console input handling
+;  - Utility routines: delay, printing, math helpers
+;
+; ----------------------------------------------------------------------------
+; Build Instructions (GNU m68k cross-tools)
+; ----------------------------------------------------------------------------
+;   m68k-elf-as   -m68020 -o agc_asm.o agc_asm.s
+;   m68k-elf-ld   -Ttext=0x00100000 -o agc_asm.elf agc_asm.o
+;   m68k-elf-objcopy -O srec   agc_asm.elf agc_asm.srec
+;   m68k-elf-objcopy -O binary agc_asm.elf agc_asm.bin
+;
+; ----------------------------------------------------------------------------
+; Hardware Assumptions
+; ----------------------------------------------------------------------------
+; - DUART base: 0xFFFE0000 (MC68681-compatible; may differ per MVME160 variant)
+; - ADC base:   0xF0000000 (VME-mapped 16-bit ADC register)
+; - DAC base:   0xF1000000 (VME-mapped 16-bit DAC register)
+; - CPU clock:  ~20 MHz
+;
+; Adjust constants below to match your system.
+; ----------------------------------------------------------------------------
+
+                .cpu    68020
+                .text
+                .globl  _entry
+
+; ====== Configuration ========================================================
+DUART_BASE      .equ    0xFFFE0000      ; DUART base address (adjust for board)
+SRA_OFF         .equ    0x01            ; Status Register A offset
+CSRA_OFF        .equ    0x01            ; Clock Select A offset
+CRA_OFF         .equ    0x05            ; Command Register A offset
+MR1A_OFF        .equ    0x00            ; Mode Register 1A (write)
+THRA_RBA_OFF    .equ    0x03            ; Tx Holding / Rx Buffer A offset
+ACR_OFF         .equ    0x09            ; Auxiliary Control Register offset
+
+CSRA_9600       .equ    0x00BB          ; Baud rate select value (example)
+
+ADC_BASE        .equ    0xF0000000      ; VME ADC base address (read)
+DAC_BASE        .equ    0xF1000000      ; VME DAC base address (write)
+
+CPU_FREQ_HZ     .equ    20000000        ; 20 MHz CPU clock
+TICK_US         .equ    10000           ; 10 ms control cycle period (100 Hz)
+
+; ====== Vector Table (only used if booting standalone) ========================
+                .align  4
+_vectors:
+                .long   0x00180000      ; Initial stack pointer (top of RAM)
+                .long   _entry          ; Reset vector → start of program
+                .long   _hang           ; Bus error handler
+                .long   _hang           ; Address error handler
+                .long   _hang           ; Illegal instruction handler
+                .long   _hang           ; Divide-by-zero handler
+                .long   _hang           ; Check instruction handler
+                .long   _hang           ; Trapv handler
+                .long   _hang           ; Privilege violation handler
+                .long   _hang           ; Trace handler
+                .long   _hang           ; Line 1010 emulator
+                .long   _hang           ; Line 1111 emulator
+
+; ====== Program Entry =========================================================
+_entry:
+                bsr     duart_init              ; Initialize DUART for serial I/O
+                lea     banner,a0               ; Print startup banner
+                bsr     puts
+                bsr     print_help              ; (optional future help message)
+                bsr     loop                    ; Enter main control loop
+
+_hang:          bra     _hang                   ; Endless loop if halted
+
+; ====== Main Control Loop =====================================================
+; 1. Read process variable (PV) from ADC
+; 2. Compute PID correction (U) toward setpoint (SP)
+; 3. Output result to DAC
+; 4. Poll console for user input
+; 5. Delay until next tick
+;
+loop:
+                move.l  g_sp_q88,d7             ; Load SP into D7 (Q8.8 fixed-point)
+.LoopTop:
+                ; --- 1) Sample process variable from ADC ---
+                move.w  (ADC_BASE).l,d0          ; Read 16-bit ADC sample
+                and.l   #0xFFFF,d0               ; Zero upper bits
+                move.l  d0,d1
+                lsr.l   #6,d1                    ; Convert to Q8.8 range (scale)
+
+                ; --- 2) Compute error = SP - PV ---
+                move.l  d7,d2                    ; D2 = SP
+                sub.l   d1,d2                    ; D2 = error (signed Q8.8)
+
+                ; --- Proportional term: (error * Kp) >> 8 ---
+                move.l  d2,d3                    ; Copy error
+                move.w  g_kp_q88,d4              ; Load Kp (Q8.8)
+                ext.l   d4
+                move.w  d3,d5                    ; Use low 16 bits of error
+                muls    d4,d5                    ; Multiply error * Kp → D5 (32-bit)
+                asr.l   #8,d5                    ; Adjust Q8.8 scaling
+
+                ; --- Integral term: i_accum += (error * Ki) >> 8 ---
+                move.w  g_ki_q88,d6
+                ext.l   d6
+                move.w  d3,d0
+                muls    d6,d0                    ; Multiply error * Ki
+                asr.l   #8,d0                    ; Shift down Q8.8
+                add.l   g_iacc_q88,d0            ; Add to integrator accumulator
+                ; Clamp integrator within output bounds
+                move.l  g_out_min_q88,d1
+                cmp.l   d1,d0
+                bge.s   .i_ok_min
+                move.l  d1,d0
+.i_ok_min:
+                move.l  g_out_max_q88,d1
+                cmp.l   d1,d0
+                ble.s   .i_ok_max
+                move.l  d1,d0
+.i_ok_max:
+                move.l  d0,g_iacc_q88            ; Save updated integrator
+
+                ; --- Derivative term: (Δerror * Kd) >> 8 ---
+                move.l  g_prev_err_q88,d1
+                move.l  d2,d0
+                sub.l   d1,d0                    ; Δerror = current - previous
+                move.w  d0,d1
+                move.w  g_kd_q88,d6
+                ext.l   d6
+                muls    d6,d1                    ; Multiply Δerror * Kd
+                asr.l   #8,d1                    ; Scale to Q8.8
+                move.l  d2,g_prev_err_q88        ; Update previous error
+
+                ; --- Output sum and clamp ---
+                move.l  d5,d0                    ; D0 = P term
+                add.l   g_iacc_q88,d0
+                add.l   d1,d0                    ; D0 = total output (Q8.8)
+                move.l  g_out_min_q88,d1
+                cmp.l   d1,d0
+                bge.s   .o_ok_min
+                move.l  d1,d0
+.o_ok_min:
+                move.l  g_out_max_q88,d1
+                cmp.l   d1,d0
+                ble.s   .o_ok_max
+                move.l  d1,d0
+.o_ok_max:
+                move.l  d0,d6                    ; D6 = control output Q8.8
+
+                ; --- 3) Write actuator output to DAC ---
+                move.l  d6,d1
+                cmp.l   #0,d1                    ; Ensure non-negative output
+                bge.s   .u_nonneg
+                moveq   #0,d1
+.u_nonneg:
+                lsl.l   #6,d1                    ; Convert Q8.8 → raw DAC units
+                move.w  d1,(DAC_BASE).l          ; Write to DAC output register
+
+                ; --- 4) Poll console (non-blocking) for user input ---
+                bsr     console_poll
+                move.l  g_sp_q88,d7              ; Reload SP in case of change
+
+                ; --- 5) Delay until next control cycle ---
+                bsr     delay_tick
+                bra     .LoopTop
+
+; ====== Console Poll ==========================================================
+; Check if DUART has a received byte. If yes, interpret command key.
+console_poll:
+                movem.l d0-d2/a0,-(sp)
+                move.b  (DUART_BASE+SRA_OFF).l,d0 ; Read DUART status register
+                btst    #0,d0                    ; Test RxRDY bit
+                beq.s   .nochar                  ; Skip if no character
+                move.b  (DUART_BASE+THRA_RBA_OFF).l,d0 ; Read received byte
+                move.b  d0,(DUART_BASE+THRA_RBA_OFF).l ; Echo back
+
+                ; Interpret key presses and call associated handler
+                cmp.b   #'[',d0
+                bne.s   1f
+                bsr     sp_dec
+                bra.s   .done
+1:              cmp.b   #']',d0
+                bne.s   2f
+                bsr     sp_inc
+                bra.s   .done
+2:              cmp.b   #'(',d0
+                bne.s   3f
+                bsr     kp_dec
+                bra.s   .done
+3:              cmp.b   #')',d0
+                bne.s   4f
+                bsr     kp_inc
+                bra.s   .done
+4:              cmp.b   #'{',d0
+                bne.s   5f
+                bsr     ki_dec
+                bra.s   .done
+5:              cmp.b   #'}',d0
+                bne.s   6f
+                bsr     ki_inc
+                bra.s   .done
+6:              cmp.b   #'<',d0
+                bne.s   7f
+                bsr     kd_dec
+                bra.s   .done
+7:              cmp.b   #'>',d0
+                bne.s   8f
+                bsr     kd_inc
+                bra.s   .done
+8:              cmp.b   #'g',d0
+                bne.s   .done
+                bsr     print_status             ; Print PV, SP, U, raw
+                bra.s   .done
+
+.nochar:        ; No received data
+.done:          movem.l (sp)+,d0-d2/a0
+                rts
+
+; ====== DUART Initialization ==================================================
+; Configure channel A for 9600 baud, 8 data bits, no parity, 1 stop bit.
+duart_init:
+                move.b  #0x10,(DUART_BASE+CRA_OFF).l ; Reset MR pointer
+                move.b  #0x20,(DUART_BASE+CRA_OFF).l ; Reset Rx
+                move.b  #0x30,(DUART_BASE+CRA_OFF).l ; Reset Tx
+                move.b  #0x40,(DUART_BASE+CRA_OFF).l ; Reset error flags
+                move.b  #0x13,(DUART_BASE+MR1A_OFF).l ; 8 data bits, no parity
+                move.b  #0x07,(DUART_BASE+MR1A_OFF).l ; 1 stop bit
+                move.b  #CSRA_9600,(DUART_BASE+CSRA_OFF).l ; Set baud rate
+                move.b  #0x05,(DUART_BASE+CRA_OFF).l ; Enable Tx & Rx
+                rts
+
+; ====== Utility: Busy-wait delay for TICK_US ================================
+delay_tick:
+                movem.l d0,-(sp)
+                move.l  #CPU_FREQ_HZ/1000000,d0  ; Approximate iterations per µs
+                lsr.l   #2,d0                    ; Divide by K≈4 for calibration
+                mulu    #TICK_US,d0              ; Scale to desired delay
+.wait:          subq.l  #1,d0
+                bne.s   .wait
+                movem.l (sp)+,d0
+                rts
+
+; ====== Data and BSS ==========================================================
+                .data
+banner:         .asciz  "\r\nMVME160 AGC (68k asm) 100Hz PID Controller\r\n'['/']' SP  '()' Kp  '{}' Ki  '<>' Kd  'g' status\r\n"
+msg_pv:         .asciz  "PV="
+msg_sp:         .asciz  " SP="
+msg_u:          .asciz  " U="
+msg_raw:        .asciz  " raw="
+
+                .bss
+                .align  4
+
+; Controller state variables (Q8.8 format)
+g_sp_q88:       .long   5*256            ; Default setpoint = 5.0
+
+g_kp_q88:       .word   0x00CC           ; Kp = 0.8
